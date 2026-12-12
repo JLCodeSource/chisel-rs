@@ -89,10 +89,13 @@ impl Hub {
         })
     }
 
+    /// Whether the freeze file is there. It fails closed: a dangling link, or anything but a
+    /// plain "not found", freezes.
     fn frozen(&self) -> bool {
-        self.freeze
-            .as_deref()
-            .is_some_and(|f| Path::new(f).exists())
+        self.freeze.as_deref().is_some_and(|f| {
+            !matches!(std::fs::symlink_metadata(Path::new(f)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        })
     }
 
     /// Room for one apply: not frozen, none running, none waiting for its confirm.
@@ -183,11 +186,25 @@ impl Hub {
             ));
         }
         if confirm_secs == 0 {
-            #[cfg(test)]
-            if self.fail_confirm.load(Ordering::Acquire) {
-                return Err(store_refusal("injected confirm failure".into()));
+            if let Err(e) = self.confirm_now(&mut store) {
+                // Never left waiting for a confirm nothing will send: undo it, or let the
+                // window's expiry try again.
+                match store.roll_back() {
+                    Ok(rolled_back) => {
+                        drop(store);
+                        self.rolled_back(rolled_back, "its confirm failed");
+                    }
+                    Err(_) => {
+                        drop(store);
+                        let hub = self.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                            hub.expire(seq);
+                        });
+                    }
+                }
+                return Err(store_refusal(e));
             }
-            store.confirm().map_err(store_refusal)?;
         } else {
             let hub = self.clone();
             tokio::spawn(async move {
@@ -201,6 +218,15 @@ impl Hub {
             json!({"generation": seq, "hash": generation.hash, "confirm_secs": confirm_secs}),
         );
         Ok(())
+    }
+
+    /// Confirm the generation just swapped in.
+    fn confirm_now(&self, store: &mut Store) -> Result<u64, String> {
+        #[cfg(test)]
+        if self.fail_confirm.load(Ordering::Acquire) {
+            return Err("injected confirm failure".into());
+        }
+        store.confirm()
     }
 
     /// The confirm window of generation `seq` closes now: unconfirmed, it rolls back.
@@ -380,7 +406,7 @@ impl Context {
                 hash: hash.to_owned(),
                 by: login.clone(),
                 bundle: document.to_owned(),
-                confirm_secs: request.confirm_secs.unwrap_or(0),
+                confirm_secs: confirm_secs(request.confirm_secs, false)?,
             };
             hub.store().hold(&pending).map_err(store_refusal)?;
             hub.emit("pending", json!({"seq": seq, "hash": hash}));
@@ -411,7 +437,9 @@ impl Context {
             let why = format!("only a session of {} may confirm", unconfirmed.by);
             return Err(Refusal::new(Code::Denied, why));
         }
-        let seq = store.confirm().map_err(store_refusal)?;
+        let seq = store
+            .confirm_within(jiff::Timestamp::now())
+            .map_err(|why| Refusal::new(Code::Stale, why))?;
         drop(store);
         self.hub.emit("confirmed", json!({"generation": seq}));
         *detail = Some(json!({"generation": seq}));
@@ -435,12 +463,15 @@ impl Context {
                 .previous()
                 .map_err(store_refusal)?
                 .ok_or_else(|| Refusal::new(Code::Invalid, "there is nothing to roll back"))?;
-            let config = store.get(to).map_err(store_refusal)?;
-            (
-                to,
-                config.map(|g| g.config).unwrap_or_default(),
-                store.state().high + 1,
-            )
+            let config = match store.get(to).map_err(store_refusal)? {
+                Some(generation) => generation.config,
+                None if to == 0 => Map::new(),
+                None => {
+                    let why = format!("generation {to} is not kept");
+                    return Err(Refusal::new(Code::Invalid, why));
+                }
+            };
+            (to, config, store.state().high + 1)
         };
         let login = &self.peer.principal.name;
         let plan = hub.plan_whole(&config, &grant, login)?;

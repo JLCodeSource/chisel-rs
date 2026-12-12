@@ -77,9 +77,9 @@ impl Plan {
 const SECTIONS: [&str; 3] = ["identities", "policy", "listen"];
 const LATER: [&str; 4] = ["vpn", "extensions", "forwards", "limits"];
 /// An identity's pushable fields, and the ones that stay on the node whatever a bundle says.
-const IDENTITY_FIELDS: [&str; 3] = ["remotes", "mappings", "vpn"];
+pub const IDENTITY_FIELDS: [&str; 3] = ["remotes", "mappings", "vpn"];
 const LOCAL_ONLY: [&str; 4] = ["keys", "certs", "require", "admin"];
-const POLICY_FIELDS: [&str; 2] = ["allow", "deny"];
+pub const POLICY_FIELDS: [&str; 2] = ["allow", "deny"];
 const LISTEN_FIELDS: [&str; 2] = ["host", "port"];
 
 /// The prefix of every ceiling refusal.

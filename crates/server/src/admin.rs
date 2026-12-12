@@ -29,7 +29,7 @@ use crate::watch::watch_file;
 mod apply;
 mod audit;
 mod pushable;
-pub(crate) use pushable::Pushable;
+pub(crate) use pushable::{Pushable, VPN_FIELDS};
 
 /// The admin channels one session may hold open.
 const MAX_CHANNELS: usize = 4;

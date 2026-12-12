@@ -43,6 +43,6 @@ impl Pushable {
 }
 
 /// The core's fields of an identity's `vpn` object.
-const VPN_FIELDS: [&str; 7] = [
+pub(crate) const VPN_FIELDS: [&str; 7] = [
     "allow", "offer", "reach", "deny", "address4", "address6", "dns",
 ];

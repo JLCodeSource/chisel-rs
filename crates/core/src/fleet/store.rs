@@ -88,6 +88,7 @@ impl Store {
         let dir = dir.as_ref().to_owned();
         let failed = |e: std::io::Error| format!("generation store {}: {e}", dir.display());
         private_dir().create(&dir).map_err(failed)?;
+        check_private(&dir)?;
         for entry in std::fs::read_dir(&dir).map_err(failed)? {
             let entry = entry.map_err(failed)?;
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -113,7 +114,7 @@ impl Store {
         // Built and never named, or undone by a rollback cut short.
         for seq in store.listed()? {
             if seq > store.state.current {
-                remove(&store.path(seq)).map_err(|e| store.failed(e))?;
+                store.discard(seq)?;
             }
         }
         Ok((store, rolled_back))
@@ -123,23 +124,28 @@ impl Store {
         &self.state
     }
 
-    /// Generation `seq`, if the store keeps it; never for 0.
+    /// Generation `seq`, if the store keeps it; never for 0. A kept generation's directory
+    /// without its file is an error.
     pub fn get(&self, seq: u64) -> Result<Option<Generation>, String> {
-        if seq == 0 {
+        if seq == 0 || !self.path(seq).exists() {
             return Ok(None);
         }
         match std::fs::read(self.path(seq).join(GENERATION)) {
             Ok(bytes) => Generation::parse(&bytes)
                 .map(Some)
                 .map_err(|e| format!("generation {seq} does not parse: {e}")),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(self.failed(e)),
+            Err(e) => Err(format!("generation {seq}: {}", self.failed(e))),
         }
     }
 
-    /// The generation in force; `None` at 0.
+    /// The generation in force; `None` at 0. One that `current` names and the store does not
+    /// have is an error, never no generation.
     pub fn current(&self) -> Result<Option<Generation>, String> {
-        self.get(self.state.current)
+        let seq = self.state.current;
+        match self.get(seq)? {
+            None if seq != 0 => Err(format!("generation {seq}, in force, is missing")),
+            current => Ok(current),
+        }
     }
 
     /// The generations kept, oldest first.
@@ -173,6 +179,8 @@ impl Store {
         remove(&tmp).map_err(failed)?;
         private_dir().create(&tmp).map_err(failed)?;
         write_synced(&tmp.join(GENERATION), &generation.to_json()).map_err(failed)?;
+        // The file's entry in its directory is on disk before the directory is named.
+        sync_dir(&tmp).map_err(failed)?;
         let path = self.path(seq);
         remove(&path).map_err(failed)?;
         std::fs::rename(&tmp, &path).map_err(failed)?;
@@ -209,13 +217,17 @@ impl Store {
         })?;
         let kept = self.generations()?;
         for seq in kept.iter().take(kept.len().saturating_sub(KEEP)) {
-            remove(&self.path(*seq)).map_err(|e| self.failed(e))?;
+            self.discard(*seq)?;
         }
         Ok(self.state.current)
     }
 
     /// [`Store::confirm`], if the window is still open at `now`.
-    pub fn confirm_within(&mut self, _now: Timestamp) -> Result<u64, String> {
+    pub fn confirm_within(&mut self, now: Timestamp) -> Result<u64, String> {
+        let until = self.unconfirmed()?.until;
+        if now > until {
+            return Err(format!("the confirm window closed at {until}"));
+        }
         self.confirm()
     }
 
@@ -229,7 +241,7 @@ impl Store {
             high: self.state.high,
             unconfirmed: None,
         })?;
-        remove(&self.path(from)).map_err(|e| self.failed(e))?;
+        self.discard(from)?;
         Ok(RolledBack { from, to: prev })
     }
 
@@ -301,6 +313,21 @@ impl Store {
         Ok(seqs)
     }
 
+    /// Forget generation `seq`: renamed out of the store's names first, so a crash while it is
+    /// removed leaves only what [`Store::open`] removes.
+    fn discard(&self, seq: u64) -> Result<(), String> {
+        let failed = |e| self.failed(e);
+        let path = self.path(seq);
+        if !path.exists() {
+            return Ok(());
+        }
+        let old = self.dir.join(format!(".{}.old{TMP}", name(seq)));
+        remove(&old).map_err(failed)?;
+        std::fs::rename(&path, &old).map_err(failed)?;
+        sync_dir(&self.dir).map_err(failed)?;
+        remove(&old).map_err(failed)
+    }
+
     fn path(&self, seq: u64) -> PathBuf {
         self.dir.join(name(seq))
     }
@@ -327,6 +354,38 @@ fn private_dir() -> std::fs::DirBuilder {
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     builder
+}
+
+/// Refuse a store directory anyone but its owner can write, or that this user does not own:
+/// whoever can write it can put config in force. A `0700` [`private_dir`] does not change a
+/// directory that already exists.
+fn check_private(dir: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let refuse = |why: &str| format!("generation store {}: {why}", dir.display());
+        let meta = std::fs::metadata(dir).map_err(|e| refuse(&e.to_string()))?;
+        if meta.permissions().mode() & 0o022 != 0 {
+            return Err(refuse("is writable by its group or others; chmod 700 it"));
+        }
+        // A file made here is this user's: the directory must be too.
+        let probe = dir.join(format!(".owner{TMP}"));
+        let mine = crate::fsperm::private_options()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&probe)
+            .and_then(|file| file.metadata())
+            .map_err(|e| refuse(&e.to_string()))?
+            .uid();
+        let _ = std::fs::remove_file(&probe);
+        if meta.uid() != mine {
+            return Err(refuse("is not owned by the user the node runs as"));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
 }
 
 /// Write `value` to a new private file at `path`, on disk before this returns.
